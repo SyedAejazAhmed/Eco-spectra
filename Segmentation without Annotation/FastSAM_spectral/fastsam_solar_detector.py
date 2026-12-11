@@ -23,13 +23,24 @@ import torch
 # FastSAM imports (using Ultralytics built-in implementation)
 from ultralytics import FastSAM
 
+# Shared spectral preprocessing and late-fusion helpers
+BASE_DIR = Path(__file__).resolve().parent
+SEGMENTATION_DIR = BASE_DIR.parent
+if str(SEGMENTATION_DIR) not in sys.path:
+    sys.path.insert(0, str(SEGMENTATION_DIR))
+
+from spectral_fusion import (  # noqa: E402
+    fuse_detections_with_spectral,
+    prepare_spectral_image,
+    spectral_fusion_metadata,
+)
+
 # Configuration
 DEBUG_MODE = True
 TEST_MODE = True
 TEST_IMAGES_COUNT = 10
 
 # Paths
-BASE_DIR = Path(__file__).parent
 IMAGE_DIR = BASE_DIR.parent.parent / "Data Analytics" / "Google_MapStaticAPI" / "images"
 CSV_PATH = BASE_DIR.parent.parent / "Data Analytics" / "EI_train_data(Sheet1).csv"
 OUTPUT_DIR = BASE_DIR / "output"
@@ -39,7 +50,8 @@ VIS_DIR = OUTPUT_DIR / "visualizations"
 MASKS_DIR = OUTPUT_DIR / "masks"
 
 # Model paths
-FASTSAM_CHECKPOINT = BASE_DIR / "weights" / "FastSAM-x.pt"  # Will download if not exists
+FASTSAM_CHECKPOINT = BASE_DIR / "FastSAM-x.pt"
+FINETUNED_CHECKPOINT = BASE_DIR / "finetuned_model" / "weights" / "best.pt"
 
 # Detection parameters
 CONFIDENCE_THRESHOLD = 0.3
@@ -61,6 +73,29 @@ TEXT_PROMPTS = [
 # Logging
 DETECTION_LOG = BASE_DIR / "detection_log_fastsam.txt"
 FASTSAM_MODEL_LOG = BASE_DIR / "FastSAM_model_logs.txt"
+
+def validate_fastsam_checkpoint(checkpoint: Path):
+    """Reject missing checkpoints and Git LFS pointer stubs before model loading."""
+    if not checkpoint.is_file():
+        raise FileNotFoundError(
+            f"FastSAM checkpoint not found: {checkpoint}\n"
+            "Install Git LFS, run `git lfs install`, then from the repository root run:\n"
+            'git lfs pull --include="Segmentation without Annotation/FastSAM_spectral/FastSAM-x.pt"'
+        )
+
+    with checkpoint.open("rb") as checkpoint_file:
+        header = checkpoint_file.read(128)
+    if header.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        raise RuntimeError(
+            f"FastSAM checkpoint is only a Git LFS pointer, not model weights: "
+            f"{checkpoint}\n"
+            "Install Git LFS, run `git lfs install`, then from the repository root run:\n"
+            'git lfs pull --include="Segmentation without Annotation/FastSAM_spectral/FastSAM-x.pt"'
+        )
+    if checkpoint.stat().st_size < 1_000_000:
+        raise RuntimeError(
+            f"FastSAM checkpoint is unexpectedly small and may be truncated: {checkpoint}"
+        )
 
 def initialize_log():
     """Initialize log files with headers"""
@@ -103,9 +138,12 @@ def log_fastsam_error(image_name: str, prompt: str, error: str):
 
 def initialize_fastsam_model():
     """Initialize FastSAM model"""
+    checkpoint = FINETUNED_CHECKPOINT if FINETUNED_CHECKPOINT.is_file() else FASTSAM_CHECKPOINT
+    validate_fastsam_checkpoint(checkpoint)
     log_message("🤖 Initializing FastSAM Model...")
     log_message(f"   PyTorch Version: {torch.__version__}")
     log_message(f"   CUDA Available: {torch.cuda.is_available()}")
+    log_message(f"   Checkpoint: {checkpoint}")
     
     if torch.cuda.is_available():
         device = 'cuda'
@@ -115,11 +153,8 @@ def initialize_fastsam_model():
         log_message("   Using CPU")
     
     try:
-        # Initialize FastSAM model (will download FastSAM-x.pt if not exists)
-        # Using Ultralytics built-in FastSAM implementation
-        model = FastSAM('FastSAM-x.pt')
+        model = FastSAM(str(checkpoint))
         log_message("✅ FastSAM model loaded successfully!")
-        log_message("   Model will be auto-downloaded on first run if needed")
         return model, device
     except Exception as e:
         log_message(f"❌ Failed to load FastSAM model: {e}")
@@ -130,20 +165,22 @@ def detect_solar_panels_fastsam(
     model: FastSAM,
     device: str,
     text_prompts: List[str]
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], float]:
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], float, np.ndarray]:
     """
     Detect solar panels using FastSAM with text prompts (Ultralytics API)
     
     Returns:
         masks: Binary masks of detected panels (N, H, W)
         boxes: Bounding boxes (N, 4) in xyxy format
-        scores: Confidence scores (N,)
-        max_confidence: Maximum confidence score
+        scores: Confidence scores after spectral fusion (N,)
+        max_confidence: Maximum fused confidence score
+        spectral_support_scores: Mean spectral support for each retained mask
     """
     try:
-        # Load image
-        img = Image.open(image_path).convert("RGB")
-        img_np = np.array(img)
+        with Image.open(image_path) as source:
+            img_rgb = np.asarray(source.convert("RGB"))
+        corrected_rgb, spectral_confidence = prepare_spectral_image(img_rgb)
+        model_input = cv2.cvtColor(corrected_rgb, cv2.COLOR_RGB2BGR)
         
         all_masks = []
         all_boxes = []
@@ -156,7 +193,7 @@ def detect_solar_panels_fastsam(
             
             # Run FastSAM everything mode
             results = model(
-                str(image_path),
+                model_input,
                 device=device,
                 retina_masks=True,
                 imgsz=640,
@@ -206,19 +243,31 @@ def detect_solar_panels_fastsam(
             masks = np.array(all_masks)
             boxes = np.array(all_boxes)
             scores = np.array(all_scores)
-            max_confidence = np.max(scores)
-            
-            log_message(f"   ✓ Detected {len(masks)} segments", to_console=False)
-            
-            return masks, boxes, scores, max_confidence
+            masks, boxes, scores, support_scores = fuse_detections_with_spectral(
+                masks,
+                boxes,
+                scores,
+                spectral_confidence,
+                min_confidence=CONFIDENCE_THRESHOLD,
+            )
+            if len(masks) > 0:
+                max_confidence = float(np.max(scores))
+                log_message(
+                    f"   ✓ Kept {len(masks)} segments after spectral fusion",
+                    to_console=False,
+                )
+                return masks, boxes, scores, max_confidence, support_scores
+
+            log_message("   ⚠️  Spectral fusion rejected all segments", to_console=False)
+            return None, None, None, 0.0, np.empty((0,), dtype=np.float32)
         else:
             log_message(f"   ⚠️  No detections", to_console=False)
-            return None, None, None, 0.0
+            return None, None, None, 0.0, np.empty((0,), dtype=np.float32)
             
     except Exception as e:
         log_fastsam_error(image_path.name, "ALL", str(e))
         log_message(f"   ❌ Critical detection error: {e}", to_console=False)
-        return None, None, None, 0.0
+        return None, None, None, 0.0, np.empty((0,), dtype=np.float32)
 
 def apply_nms(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float = 0.5) -> np.ndarray:
     """Non-Maximum Suppression to remove duplicate detections"""
@@ -393,7 +442,7 @@ def generate_json_record(
         "bbox_or_mask": bbox_or_mask,
         "image_metadata": image_metadata,
         "model": "FastSAM",
-        "detection_method": "text_prompt_segmentation"
+        "detection_method": "everything_segmentation_with_spectral_fusion"
     }
     
     return record
@@ -497,7 +546,7 @@ def process_images():
                 lat, lon, has_solar_label = None, None, None
             
             # Detect solar panels
-            masks, boxes, scores, confidence = detect_solar_panels_fastsam(
+            masks, boxes, scores, confidence, spectral_support_scores = detect_solar_panels_fastsam(
                 img_path, model, device, TEXT_PROMPTS
             )
             
@@ -526,6 +575,7 @@ def process_images():
                 qc_status, qc_notes,
                 masks, img_path
             )
+            record["spectral_fusion"] = spectral_fusion_metadata(spectral_support_scores)
             
             # Save JSON
             json_path = JSON_DIR / f"{img_path.stem}.json"

@@ -1,0 +1,19 @@
+================================================================================
+FastSAM Solar Panel Detection Log
+Session started: 2026-12-11 16:32:58
+================================================================================
+
+[2026-12-11 16:32:58] 🛰️  FASTSAM SOLAR PANEL DETECTOR
+[2026-12-11 16:32:58] ================================================================================
+[2026-12-11 16:32:58] 📅 Date: 2026-12-11 16:32:58
+[2026-12-11 16:32:58] 🎯 Project: Solar Classification Dataset
+[2026-12-11 16:32:58] ================================================================================
+[2026-12-11 16:32:58] 
+📂 Configuration:
+[2026-12-11 16:32:58]    Image Directory: /run/media/aejaz/New Volume/Projects/Solar Detection/Data Analytics/Google_MapStaticAPI/images
+[2026-12-11 16:32:58]    Output Directory: /run/media/aejaz/New Volume/Projects/Solar Detection/Segmentation without Annotation/FastSAM/output
+[2026-12-11 16:32:58]    Model: FastSAM-X
+[2026-12-11 16:32:58]    Text Prompts: ['solar panel', 'solar panels', 'photovoltaic panel', 'rooftop solar', 'PV panel', 'solar array']
+[2026-12-11 16:32:58]    Confidence Threshold: 0.3
+[2026-12-11 16:32:58]    IoU Threshold: 0.7
+[2026-12-11 16:32:58]    Min Mask Area: 25 pixels

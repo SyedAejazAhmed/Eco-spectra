@@ -1,10 +1,29 @@
-# FastSAM Solar Panel Detection
+# FastSAM Solar Panel Detection (Spectral)
 
 Fast Segment Anything Model implementation for solar panel detection from satellite imagery.
 
 ## 🎯 Overview
 
 FastSAM is a CNN-based Segment Anything Model that achieves comparable performance to Meta's SAM at 50× higher speed. This implementation uses FastSAM with text-guided prompts to detect and segment solar panels in satellite images.
+
+## 🌈 Spectral Fusion
+
+Inference now uses the shared `../spectral_fusion.py` helper and
+`Data Analysis/spectral_analysis.py`. It shadow-corrects the RGB image before
+FastSAM inference, then combines each mask's FastSAM confidence (0.7) with its
+mean spectral-pipeline support (0.3). The existing confidence threshold is
+applied to the fused score. This is RGB-proxy spectral analysis (no NIR band),
+not a 12-channel FastSAM model and does not require retraining.
+
+Run from the repository root:
+
+```bash
+./solar/bin/python "Segmentation without Annotation/FastSAM_spectral/fastsam_solar_detector.py"
+```
+
+Test mode processes 10 images. Set `TEST_MODE = False` in
+`fastsam_solar_detector.py` to process the full image directory. Fused scores
+and spectral support are recorded with the normal JSON and CSV results.
 
 ## 🚀 Key Features
 
@@ -13,6 +32,7 @@ FastSAM is a CNN-based Segment Anything Model that achieves comparable performan
 - **Memory**: 2.6GB RAM usage (vs 7GB for SAM-H)
 - **Architecture**: YOLOv8-based segmentation
 - **Text-guided**: Uses CLIP for natural language prompts
+- **Spectral fusion**: Shadow-corrected RGB input and late confidence fusion
 
 ## 📋 Requirements
 
@@ -37,20 +57,29 @@ pip install git+https://github.com/openai/CLIP.git
 ```
 
 ### Model Weights
-The FastSAM-x checkpoint will be automatically downloaded on first run:
+The repository tracks `FastSAM-x.pt` with Git LFS. After cloning, install and
+initialize Git LFS, then download the checkpoint from the repository root:
+
+```bash
+git lfs install
+git lfs pull --include="Segmentation without Annotation/FastSAM_spectral/FastSAM-x.pt"
+```
+
+Verify that the checkpoint is the full ~145 MB file, not a 134-byte text
+pointer. Then run the detector from the repository root:
+
+```bash
+./solar/bin/python "Segmentation without Annotation/FastSAM_spectral/fastsam_solar_detector.py"
+```
+
+The script now detects an unhydrated Git LFS pointer before initializing
+Ultralytics and prints these recovery commands. The checkpoint is **not**
+automatically downloaded by Ultralytics when the repository file exists as a
+pointer.
+
 - **Model**: FastSAM-x.pt (YOLOv8x-based)
 - **Size**: ~140MB
-- **Source**: Ultralytics Hub
-
-Alternatively, manually download:
-```bash
-# Create weights directory
-mkdir weights
-cd weights
-
-# Download FastSAM-x
-wget https://drive.google.com/file/d/1m1sjY4ihXBU1fZXdQ-Xdj-mDltW-2Rqv/view?usp=sharing
-```
+- **Source**: Git LFS object stored with this repository
 
 ## 🔧 Configuration
 
@@ -104,7 +133,7 @@ python fastsam_solar_detector.py
 ## 📊 Output Structure
 
 ```
-FastSAM/
+FastSAM_spectral/
 ├── output/
 │   ├── detection_results.csv          # Aggregated results
 │   ├── json_records/                  # Individual JSON per image
@@ -212,10 +241,8 @@ capacity_kw = pv_area_sqm × 0.2 kW/m²
 ### Issue: Model Download Fails
 **Solution**:
 ```bash
-# Manually download FastSAM-x.pt
-mkdir weights
-cd weights
-# Download from: https://github.com/CASIA-IVA-Lab/FastSAM#model-checkpoints
+git lfs install
+git lfs pull --include="Segmentation without Annotation/FastSAM_spectral/FastSAM-x.pt"
 ```
 
 ### Issue: CUDA Out of Memory
@@ -332,3 +359,30 @@ Apache 2.0 (inherited from FastSAM)
 **Created**: December 2, 2025  
 **Author**: Solar Detection Project Team  
 **Model**: FastSAM-x (YOLOv8-based)
+
+## Fine-tuning with spectral pseudo labels
+
+The training labels follow `MaskRCNN_Spectral`: the RGB image is converted to
+HSV, blue/black pixels are intersected with Canny edges, then contours are
+filtered by area (50–5000 px), aspect ratio (0.3–3.0), and solidity (>=0.6).
+This is pseudo-label training, not manual annotation or a 12-channel model.
+The same generated dataset is shared with the LangSAM trainer.
+
+First prepare and inspect a small dataset:
+
+```bash
+./solar/bin/python "Segmentation without Annotation/FastSAM_spectral/finetune_spectral.py" --limit 16 --prepare-only
+```
+
+After you have hydrated `FastSAM-x.pt` from Git LFS, fine-tune the YOLO
+segmentation weights initialized from FastSAM:
+
+```bash
+./solar/bin/python "Segmentation without Annotation/FastSAM_spectral/finetune_spectral.py" --epochs 25 --batch-size 2 --device 0
+```
+
+The trained checkpoint is saved to
+`FastSAM_spectral/finetuned_model/weights/best.pt`. The inference script
+automatically prefers it when present; otherwise it loads `FastSAM-x.pt`.
+Training runs are kept under `FastSAM_spectral/training_runs/`. For a short
+smoke run, use `--limit 32 --epochs 1 --batch-size 1 --run-name smoke_test`.

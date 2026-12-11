@@ -12,13 +12,17 @@ from PIL import Image
 import pandas as pd
 from pathlib import Path
 from datetime import datetime
+from typing import Optional
 from tqdm import tqdm
 import warnings
 warnings.filterwarnings('ignore')
 
 # Add root directory to path for imports
 ROOT_DIR = Path(__file__).parent.parent.parent  # Go up to Solar Detection folder
-sys.path.append(str(ROOT_DIR))
+SEGMENTATION_DIR = Path(__file__).resolve().parent.parent
+for import_dir in (ROOT_DIR, SEGMENTATION_DIR):
+    if str(import_dir) not in sys.path:
+        sys.path.insert(0, str(import_dir))
 
 try:
     from lang_sam import LangSAM
@@ -36,6 +40,14 @@ except ImportError:
     SCIPY_AVAILABLE = False
 
 import torch
+
+from spectral_fusion import (
+    SPECTRAL_CONFIDENCE_WEIGHT,
+    MODEL_CONFIDENCE_WEIGHT,
+    fuse_detections_with_spectral,
+    prepare_spectral_image,
+    spectral_fusion_metadata,
+)
 
 # ============================================
 # CONFIGURATION
@@ -57,6 +69,7 @@ JSON_OUTPUT_DIR = OUTPUT_DIR / "json_records"
 # Log files
 LOG_FILE = Path(__file__).parent / "detection_log.txt"
 SAM_MODEL_LOG = Path(__file__).parent / "SAM_model_logs.txt"  # Separate SAM model error log
+FINETUNED_LANGSAM_DIR = Path(__file__).parent / "finetuned_model"
 
 # Image parameters (from Google Maps Static API)
 # 640x640 pixels at zoom 20 (~0.15m/pixel)
@@ -141,9 +154,29 @@ def initialize_sam_model():
         log_message("   Using CPU (this will be slower)")
         device = "cpu"
     
+    grounding_config = FINETUNED_LANGSAM_DIR / "grounding_dino" / "config.json"
+    sam_config = FINETUNED_LANGSAM_DIR / "sam" / "config.json"
+    if grounding_config.exists() or sam_config.exists():
+        if not grounding_config.is_file() or not sam_config.is_file():
+            raise FileNotFoundError(
+                "The fine-tuned LangSAM checkpoint is incomplete. Expected both "
+                f"{grounding_config} and {sam_config}."
+            )
+        try:
+            from langsam_spectral_model import FineTunedLangSAM
+
+            model = FineTunedLangSAM(FINETUNED_LANGSAM_DIR, device)
+            log_message(f"✅ Fine-tuned GroundingDINO + SAM loaded from {FINETUNED_LANGSAM_DIR}")
+            return model
+        except Exception as e:
+            log_message(f"❌ Error loading fine-tuned GroundingDINO + SAM: {str(e)}")
+            raise
+
     if not LANG_SAM_AVAILABLE:
         log_message("❌ Error: lang-sam package not installed!")
-        log_message("   Install with: pip install lang-sam")
+        log_message(
+            "   Fine-tune the Transformers models first or install lang-sam for zero-shot inference."
+        )
         return None
     
     try:
@@ -159,7 +192,12 @@ def initialize_sam_model():
 # DETECTION FUNCTIONS
 # ============================================
 
-def detect_solar_panels(model, image_path, text_prompt="solar panel"):
+def detect_solar_panels(
+    model,
+    image_path,
+    text_prompt="solar panel",
+    image_rgb: Optional[np.ndarray] = None,
+):
     """
     Detect solar panels in image using SAM with text prompt.
     Includes fallback mechanisms and better error handling.
@@ -171,7 +209,10 @@ def detect_solar_panels(model, image_path, text_prompt="solar panel"):
     """
     try:
         # Load image
-        image_pil = Image.open(image_path).convert("RGB")
+        if image_rgb is None:
+            image_pil = Image.open(image_path).convert("RGB")
+        else:
+            image_pil = Image.fromarray(image_rgb.astype(np.uint8, copy=False))
         
         # Try main detection
         try:
@@ -679,7 +720,7 @@ def generate_json_record(sample_id, lat, lon, has_solar_label, masks, boxes, sco
         'qc_notes': qc_result['qc_notes'],
         'bbox_or_mask': f"bbox: {bbox_str}" if bbox_str else mask_info,
         'image_metadata': image_metadata,
-        'detection_method': 'SAM_LangSAM_ZeroShot',
+        'detection_method': 'SAM_LangSAM_ZeroShot_SpectralFusion',
         'zero_shot_enabled': ENABLE_ZERO_SHOT_COUNTING
     }
     
@@ -785,7 +826,7 @@ def process_images(model):
     image_files = sorted(IMAGE_DIR.glob("*.png"))
     
     if TEST_MODE:
-        image_files = image_files[:10]
+        image_files = image_files[:TEST_IMAGES_COUNT]
         log_message(f"\n⚠️  TEST MODE: Processing only {len(image_files)} images")
     
     log_message(f"\n📁 Found {len(image_files)} images to process")
@@ -808,6 +849,9 @@ def process_images(model):
     for image_file in tqdm(image_files, desc="Processing images"):
         try:
             sample_id = image_file.stem
+            with Image.open(image_file) as source:
+                original_rgb = np.asarray(source.convert("RGB"))
+            corrected_rgb, spectral_confidence = prepare_spectral_image(original_rgb)
             
             # Try different text prompts
             all_masks_list = []
@@ -816,7 +860,9 @@ def process_images(model):
             
             successful_prompts = 0
             for prompt in TEXT_PROMPTS:
-                masks, boxes, scores = detect_solar_panels(model, image_file, prompt)
+                masks, boxes, scores = detect_solar_panels(
+                    model, image_file, prompt, corrected_rgb
+                )
                 if len(masks) > 0:
                     successful_prompts += 1
                     all_masks_list.append(masks)
@@ -838,6 +884,22 @@ def process_images(model):
                 best_scores = np.array([])
                 if DEBUG_MODE and TEST_MODE:
                     log_message(f"   ⚠️  No detections from any prompt")
+
+            best_masks, best_boxes, best_scores, spectral_support_scores = (
+                fuse_detections_with_spectral(
+                    best_masks,
+                    best_boxes,
+                    best_scores,
+                    spectral_confidence,
+                    min_confidence=CONFIDENCE_THRESHOLD,
+                )
+            )
+            if DEBUG_MODE and TEST_MODE:
+                log_message(
+                    f"   🔬 Spectral fusion retained {len(best_masks)} detections "
+                    f"(model weight {MODEL_CONFIDENCE_WEIGHT:.1f}, "
+                    f"spectral weight {SPECTRAL_CONFIDENCE_WEIGHT:.1f})"
+                )
             
             # Calculate metrics (with zero-shot counting)
             metrics = calculate_panel_metrics(best_masks, best_boxes, best_scores)
@@ -861,6 +923,9 @@ def process_images(model):
                 sample_id, lat, lon, has_solar_label,
                 best_masks, best_boxes, best_scores,
                 metrics, qc_result
+            )
+            json_record["spectral_fusion"] = spectral_fusion_metadata(
+                spectral_support_scores
             )
             
             # Save JSON record

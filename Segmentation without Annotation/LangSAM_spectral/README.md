@@ -1,8 +1,32 @@
-# GroundingDINO + SAM (Lang-SAM) Solar Panel Detection
+# GroundingDINO + SAM (Lang-SAM) Solar Panel Detection (Spectral)
 
-⚠️ **STATUS: FAILED - Tensor Dimension Errors**
+⚠️ **Legacy zero-shot Lang-SAM path:** the installed `lang-sam` integration may
+still encounter the tensor-dimension errors documented below. Fine-tuned
+Transformers checkpoints use the project's own compatible GroundingDINO + SAM
+adapter instead.
 
 This approach uses Lang-SAM (GroundingDINO + Meta's SAM) for text-prompt based solar panel detection. Unfortunately, it encounters critical tensor dimension errors preventing any successful detections.
+
+## 🌈 Spectral Fusion
+
+The detector now uses the shared `../spectral_fusion.py` helper and
+`Data Analysis/spectral_analysis.py`. Each image is shadow-corrected before
+Lang-SAM inference; detections are then rescored using 0.7 model confidence
+and 0.3 mean spectral-pipeline support, with the existing confidence threshold
+applied to the fused score. This is RGB-proxy spectral analysis (no NIR band),
+not a 12-channel Lang-SAM model and does not require retraining.
+Spectral fusion does not fix the GroundingDINO tensor-dimension errors listed
+below; if Lang-SAM fails to produce masks, there are no detections to fuse.
+
+Run from the repository root:
+
+```bash
+./solar/bin/python "Segmentation without Annotation/LangSAM_spectral/sam_solar_detector.py"
+```
+
+Test mode processes 5 images. Set `TEST_MODE = False` in `sam_solar_detector.py`
+to process the full image directory. Fused scores and spectral support are
+included in each JSON record and in the results CSV.
 
 ## ❌ Critical Issues Identified
 
@@ -24,7 +48,7 @@ Tensor sizes: [44/48/72/52, 1, 4]
 
 ## Alternative: FastSAM
 
-✅ **See `../FastSAM/` directory for working implementation**
+✅ **See `../FastSAM_spectral/` directory for the FastSAM implementation**
 
 FastSAM uses YOLOv8 architecture instead of GroundingDINO, avoiding these tensor errors while being 11× faster.
 
@@ -159,7 +183,7 @@ The tensor dimension errors are **internal to GroundingDINO** and cannot be reso
 - GroundingDINO's internal feature map processing
 - Text tokenization lengths varying by prompt
 
-**Recommendation**: Use FastSAM alternative (see `../FastSAM/`)
+**Recommendation**: Use FastSAM alternative (see `../FastSAM_spectral/`) or fine-tune both components with the workflow below.
 
 ---
 
@@ -337,3 +361,33 @@ Capacity Statistics:
 - GPU highly recommended for faster processing
 - Adjust parameters based on your imagery resolution
 - Zero-shot counting works best with clear satellite imagery
+
+## Fine-tuning GroundingDINO and SAM
+
+This workflow mirrors `MaskRCNN_Spectral` and fine-tunes **both** GroundingDINO
+and SAM. It uses RGB images with pseudo masks generated from the same
+blue/black HSV + Canny contour pipeline; it does not train a 12-channel model.
+The shared prepared dataset is written to
+`Segmentation without Annotation/spectral_training_data/`.
+
+Prepare a small dataset without downloading model weights:
+
+```bash
+./solar/bin/python "Segmentation without Annotation/LangSAM_spectral/finetune_spectral.py" --limit 16 --prepare-only
+```
+
+The training script downloads/caches its public Transformers starting weights
+on first run (`IDEA-Research/grounding-dino-tiny` and `facebook/sam-vit-base`).
+The components train sequentially to avoid keeping both model backbones in GPU
+memory at once. Try a short run first, then train on the complete dataset:
+
+```bash
+./solar/bin/python "Segmentation without Annotation/LangSAM_spectral/finetune_spectral.py" --limit 32 --epochs 1 --sam-max-boxes 4 --device cuda --output-dir "Segmentation without Annotation/LangSAM_spectral/smoke_model"
+./solar/bin/python "Segmentation without Annotation/LangSAM_spectral/finetune_spectral.py" --epochs 10 --sam-max-boxes 8 --device cuda
+```
+
+The complete run saves both models and their processors in
+`LangSAM_spectral/finetuned_model/grounding_dino/` and
+`LangSAM_spectral/finetuned_model/sam/`. The inference script detects those
+checkpoints and uses them automatically; if they are absent it falls back to
+the installed `lang-sam` zero-shot package.
